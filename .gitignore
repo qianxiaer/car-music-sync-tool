@@ -22,18 +22,17 @@
 # Build & Dependencies
 node_modules/
 target/
+src-tauri/target/
+src-tauri/gen/schemas/
 dist/
+dist-release/
 build/
 out/
 release/
-.gradle/
 __pycache__/
 *.py[cod]
-*$py.class
 .venv/
 venv/
-.next/
-.nuxt/
 .cache/
 
 # Binaries & Packages
@@ -41,15 +40,9 @@ venv/
 *.msi
 *.dmg
 *.apk
-*.apk.idsig
 *.zip
 *.7z
 *.tar.gz
-*.gguf
-*.onnx
-*.vdex
-*.odex
-*.dex
 
 # IDE & OS
 .idea/

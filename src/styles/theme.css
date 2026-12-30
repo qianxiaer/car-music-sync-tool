@@ -1,0 +1,213 @@
+@import "tailwindcss";
+
+:root {
+  --bg-root: #0d0f14;
+  --bg-titlebar: #0e1017;
+  --bg-sidebar: #12151e;
+  --bg-card: #151822;
+  --bg-input: #151923;
+  --bg-table: #11141c;
+  --bg-table-alt: #141822;
+  --bg-hover: #1b2233;
+  --bg-selected: #16304a;
+  --border-subtle: #1e2330;
+  --border-card: #222736;
+  --border-input: #272d3d;
+  --text-primary: #e2e8f0;
+  --text-bright: #f8fafc;
+  --text-muted: #94a3b8;
+  --text-dim: #64748b;
+  --accent: #38bdf8;
+  --accent-solid: #0284c7;
+  --success: #34d399;
+  --success-solid: #0f766e;
+  --warning: #fbbf24;
+  --danger: #f87171;
+  --danger-solid: #b91c1c;
+  --scrollbar-thumb: #2b3245;
+  --scrollbar-track: transparent;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-root);
+  color: var(--text-primary);
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/* 自定义滚动条（遵守 Modern Web Guidance） */
+.scroller {
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+@supports not (scrollbar-color: auto) {
+  .scroller {
+    scrollbar-width: auto;
+  }
+  .scroller::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .scroller::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+  .scroller::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* 原生模态框约束，阻止背后页面联动滚动 */
+dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-card);
+  border-radius: 12px;
+  background-color: #0f1117;
+  color: #f1f5f9;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgba(5, 7, 11, 0.72);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* 长列表虚拟/延迟渲染优化 */
+.deferred-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 52px;
+}
+
+/* 统一按钮基础交互 */
+.btn-base {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 7px;
+  padding: 6px 13px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease, opacity 160ms ease;
+  border: 1px solid #2c3345;
+  background-color: #1e2330;
+  color: #e2e8f0;
+}
+
+.btn-base:hover:not(:disabled) {
+  background-color: #272d3d;
+  border-color: #3b445c;
+  color: #ffffff;
+}
+
+.btn-base:disabled {
+  background-color: #171a24;
+  color: #4b5563;
+  border-color: #1f2330;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background-color: #0284c7;
+  border-color: #0ea5e9;
+  color: #ffffff;
+}
+.btn-primary:hover:not(:disabled) {
+  background-color: #0369a1;
+  border-color: #38bdf8;
+}
+
+.btn-success {
+  background-color: #0f766e;
+  border-color: #14b8a6;
+  color: #ffffff;
+}
+.btn-success:hover:not(:disabled) {
+  background-color: #115e59;
+}
+
+.btn-danger {
+  background-color: #2c151a;
+  border-color: #7f1d1d;
+  color: #fca5a5;
+}
+.btn-danger:hover:not(:disabled) {
+  background-color: #dc2626;
+  border-color: #ef4444;
+  color: #ffffff;
+}
+
+.btn-danger-solid {
+  background-color: #b91c1c;
+  border-color: #dc2626;
+  color: #ffffff;
+}
+.btn-danger-solid:hover:not(:disabled) {
+  background-color: #dc2626;
+}
+
+.btn-warning {
+  background-color: #2b2112;
+  border-color: #78350f;
+  color: #fbbf24;
+}
+.btn-warning:hover:not(:disabled) {
+  background-color: #92400e;
+  color: #ffffff;
+}
+
+.btn-ghost {
+  background-color: transparent;
+  border-color: transparent;
+  color: #94a3b8;
+}
+.btn-ghost:hover:not(:disabled) {
+  background-color: #1e2330;
+  border-color: transparent;
+  color: #f8fafc;
+}
+
+.input-dark {
+  background-color: #151923;
+  border: 1px solid #272d3d;
+  border-radius: 8px;
+  padding: 7px 12px;
+  color: #f8fafc;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+.input-dark:focus {
+  border-color: #38bdf8;
+  background-color: #171c28;
+}
+
+.card-box {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+}

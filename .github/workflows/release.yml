@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v2.4.0)'
+        description: 'Release tag name (e.g. v3.0.0)'
         required: true
 
 permissions:
@@ -31,87 +31,140 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Resolved release tag=$tag version=$ver"
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-
-      - name: Verify code version matches tag
+      - name: Verify versions across package.json, Cargo.toml, tauri.conf.json
         shell: pwsh
         run: |
-          python scripts/build_release.py check-version --tag "${{ steps.meta.outputs.tag }}"
-
-      - name: Install dependencies
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
-
-      - name: Verify icon assets
-        shell: pwsh
-        run: |
-          python -c "from PIL import Image; im = Image.open('app_icon.ico'); print('ICO size:', im.size); img = Image.open('app_icon.png'); print('PNG size:', img.size)"
-
-      - name: Run unit tests
-        shell: pwsh
-        run: |
-          python -m unittest discover -s tests -v
-
-      - name: Generate Windows PE version resource
-        shell: pwsh
-        run: |
-          python scripts/build_release.py gen-version-info --tag "${{ steps.meta.outputs.tag }}" --out build/version_info.txt
-
-      - name: Build single-file portable EXE with PyInstaller
-        shell: pwsh
-        env:
-          CAR_MUSIC_VERSION_FILE: ${{ github.workspace }}\build\version_info.txt
-        run: |
-          python -m PyInstaller --clean --noconfirm "车载音乐管家.spec"
-          if (-not (Test-Path "dist\车载音乐管家.exe")) { throw "Missing dist\车载音乐管家.exe" }
-          python scripts/build_release.py verify-pe --exe "dist\车载音乐管家.exe" --tag "${{ steps.meta.outputs.tag }}"
-          New-Item -ItemType Directory -Force -Path "dist\release" | Out-Null
-          $portableOut = "dist\release\car-music-sync-tool-${{ steps.meta.outputs.tag }}-windows-x64-portable.exe"
-          Copy-Item "dist\车载音乐管家.exe" $portableOut -Force
-
-      - name: Build NSIS Installer EXE
-        shell: pwsh
-        run: |
-          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
-          if (-not $makensis) {
-            $cand = "C:\Program Files (x86)\NSIS\makensis.exe"
-            if (Test-Path $cand) { $makensis = $cand }
+          $expected = "${{ steps.meta.outputs.version }}"
+          $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
+          $tauri = Get-Content "src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json
+          $cargoTxt = Get-Content "src-tauri\Cargo.toml" -Raw
+          if ($cargoTxt -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Cannot parse version in src-tauri/Cargo.toml" }
+          $cargoVer = $Matches[1]
+          if ($pkg.version -ne $expected -or $tauri.version -ne $expected -or $cargoVer -ne $expected) {
+            throw "Version mismatch: expected=$expected pkg=$($pkg.version) tauri=$($tauri.version) cargo=$cargoVer"
           }
-          if (-not $makensis) { throw "makensis.exe not found on windows-latest runner" }
-          $ver = "${{ steps.meta.outputs.version }}"
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $outExe = (Resolve-Path "dist\release").Path + "\car-music-sync-tool-$tag-windows-x64-setup.exe"
-          $portableExe = (Resolve-Path "dist\车载音乐管家.exe").Path
-          $iconExe = (Resolve-Path "app_icon.ico").Path
-          & $makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$ver" "/DPORTABLE_EXE=$portableExe" "/DOUT_FILE=$outExe" "/DICON_FILE=$iconExe" "installer\car_music_installer.nsi"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path $outExe)) { throw "Missing installer output: $outExe" }
+          Write-Host "Version check passed: $expected"
 
-      - name: Generate SHA256SUMS.txt and latest.json
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck & build frontend
         shell: pwsh
         run: |
-          python scripts/build_release.py gen-manifest --tag "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" --release-dir "dist\release" --changelog "CHANGELOG.md"
-          Get-ChildItem "dist\release" | Select-Object Name, Length
+          npm run typecheck
+          npm run build
+
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri portable EXE and NSIS installer
+        shell: pwsh
+        run: npx tauri build --bundles nsis
+
+      - name: Collect release assets, PE version check & checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $portableSrc = "src-tauri\target\release\car-music-sync-tool.exe"
+          if (-not (Test-Path $portableSrc)) { throw "Missing portable exe: $portableSrc" }
+
+          $peVer = (Get-Item $portableSrc).VersionInfo.FileVersion
+          Write-Host "Portable EXE PE FileVersion: $peVer"
+          if (-not $peVer.StartsWith($ver)) {
+            throw "PE FileVersion mismatch: expected prefix $ver, got $peVer"
+          }
+
+          $nsisDir = "src-tauri\target\release\bundle\nsis"
+          $setupSrc = Get-ChildItem $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $setupSrc) { throw "Missing NSIS setup exe in $nsisDir" }
+
+          $outDir = "dist-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $portableName = "car-music-sync-tool-$tag-windows-x64-portable.exe"
+          $setupName = "car-music-sync-tool-$tag-windows-x64-setup.exe"
+          $portableDst = Join-Path $outDir $portableName
+          $setupDst = Join-Path $outDir $setupName
+
+          Copy-Item $portableSrc $portableDst -Force
+          Copy-Item $setupSrc.FullName $setupDst -Force
+
+          $pHash = (Get-FileHash $portableDst -Algorithm SHA256).Hash.ToLower()
+          $iHash = (Get-FileHash $setupDst -Algorithm SHA256).Hash.ToLower()
+          $pSize = (Get-Item $portableDst).Length
+          $iSize = (Get-Item $setupDst).Length
+
+          @(
+            "$pHash *$portableName"
+            "$iHash *$setupName"
+          ) | Out-File -FilePath (Join-Path $outDir "SHA256SUMS.txt") -Encoding utf8
+
+          # Extract changelog section for this tag
+          $cl = Get-Content "CHANGELOG.md" -Raw -Encoding utf8
+          $notes = "车载音乐管家 $tag 正式发布。"
+          $escapedVer = [regex]::Escape($ver)
+          if ($cl -match "(?ms)^##\s+\[?v?$escapedVer\]?[^\r\n]*\r?\n(.*?)(?=\r?\n##\s+|\z)") {
+            $extracted = $Matches[1].Trim()
+            if ($extracted) { $notes = $extracted }
+          }
+          $notes | Out-File -FilePath (Join-Path $outDir "release_notes.md") -Encoding utf8
+
+          $repo = "${{ github.repository }}"
+          $latestObj = [ordered]@{
+            app = "车载音乐管家"
+            slug = "car-music-sync-tool"
+            tag_name = $tag
+            version = $ver
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            html_url = "https://github.com/$repo/releases/tag/$tag"
+            notes = $notes
+            assets = [ordered]@{
+              portable = [ordered]@{
+                name = $portableName
+                url = "https://github.com/$repo/releases/download/$tag/$portableName"
+                sha256 = $pHash
+                size = $pSize
+              }
+              installer = [ordered]@{
+                name = $setupName
+                url = "https://github.com/$repo/releases/download/$tag/$setupName"
+                sha256 = $iHash
+                size = $iSize
+              }
+            }
+          }
+          $latestObj | ConvertTo-Json -Depth 6 | Out-File -FilePath (Join-Path $outDir "latest.json") -Encoding utf8
+          Get-ChildItem $outDir | Select-Object Name, Length
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: 车载音乐管家 ${{ steps.meta.outputs.tag }}
-          body_path: dist/release/release_notes.md
+          body_path: dist-release/release_notes.md
           draft: false
           prerelease: false
           files: |
-            dist/release/car-music-sync-tool-${{ steps.meta.outputs.tag }}-windows-x64-portable.exe
-            dist/release/car-music-sync-tool-${{ steps.meta.outputs.tag }}-windows-x64-setup.exe
-            dist/release/SHA256SUMS.txt
-            dist/release/latest.json
+            dist-release/car-music-sync-tool-${{ steps.meta.outputs.tag }}-windows-x64-portable.exe
+            dist-release/car-music-sync-tool-${{ steps.meta.outputs.tag }}-windows-x64-setup.exe
+            dist-release/SHA256SUMS.txt
+            dist-release/latest.json
 
       - name: Verify anonymous latest.json & release assets
         shell: pwsh
