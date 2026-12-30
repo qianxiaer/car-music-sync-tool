@@ -48,11 +48,12 @@ from PyQt6.QtWidgets import (
     QComboBox, QMessageBox, QFrame, QAbstractItemView, QFileDialog,
     QCheckBox, QSystemTrayIcon, QMenu, QGridLayout, QDialog, QSplitter
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QEvent
-from PyQt6.QtGui import QFont, QColor, QIcon, QPixmap, QPainter, QKeySequence, QShortcut, QAction
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QEvent, QUrl
+from PyQt6.QtGui import QFont, QColor, QIcon, QPixmap, QPainter, QKeySequence, QShortcut, QAction, QDesktopServices
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 import app_paths
+import app_updater
 import music_api
 import usb_manager
 import id3_helper
@@ -63,7 +64,7 @@ from ui_theme import make_icon, build_app_stylesheet
 from player_bar import MusicPlayerBar, LyricDrawerPanel
 from taskbar_widget import TaskbarMiniPlayer
 
-APP_VERSION = "v2.3"
+APP_VERSION = app_updater.APP_VERSION
 SINGLE_INSTANCE_KEY = "CarMusicManager_SingleInstance_v2"
 
 PAGE_LIBRARY = 0
@@ -99,6 +100,7 @@ def load_config():
         "skip_favorites_in_library": True,
         "show_lyric_drawer": True,
         "show_taskbar_player": True,
+        "auto_check_update": True,
         "last_song_id": None,
         "last_song_file": "",
         "window_geometry": None,
@@ -1412,6 +1414,404 @@ class CloudQueueWorker(QThread):
             self._save_pending_store()
 
 
+# ----------------- 自动检查更新与一键重启更新 ----------------- #
+
+
+class UpdateCheckWorker(QThread):
+    """后台异步查询 GitHub Releases 最新版本"""
+    finished_signal = pyqtSignal(object, str)
+
+    def run(self):
+        try:
+            info = app_updater.fetch_latest_release(timeout=15)
+            self.finished_signal.emit(info, "")
+        except Exception as exc:
+            self.finished_signal.emit(None, app_updater.format_error_chain(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """后台流式下载更新包并执行 SHA256 + PE 版本校验"""
+    progress_signal = pyqtSignal(int, int, float)
+    status_signal = pyqtSignal(str)
+    finished_signal = pyqtSignal(str, str, str)  # (downloaded_path, effective_mode, error_msg)
+
+    def __init__(self, asset, target_version, effective_mode):
+        super().__init__()
+        self.asset = asset
+        self.target_version = target_version
+        self.effective_mode = effective_mode
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def is_cancelled(self):
+        return self._cancelled
+
+    def run(self):
+        try:
+            self.status_signal.emit(f"正在下载 {self.asset.name} ...")
+            path = app_updater.download_release_asset(
+                self.asset,
+                target_version=self.target_version,
+                progress_cb=lambda d, t, s: self.progress_signal.emit(int(d), int(t), float(s)),
+                is_cancelled=self.is_cancelled,
+                timeout=30,
+            )
+            if self._cancelled:
+                self.finished_signal.emit("", self.effective_mode, "CANCELLED")
+                return
+            self.status_signal.emit("校验完整性完成，准备更新...")
+            self.finished_signal.emit(path, self.effective_mode, "")
+        except app_updater.UpdateCancelledError:
+            self.finished_signal.emit("", self.effective_mode, "CANCELLED")
+        except Exception as exc:
+            self.finished_signal.emit("", self.effective_mode, app_updater.format_error_chain(exc))
+
+
+class UpdateDialog(QDialog):
+    """检查更新与一键下载替换重启对话框"""
+
+    def __init__(self, main_window, initial_info=None):
+        super().__init__(main_window)
+        self._main = main_window
+        self._release_info = initial_info
+        self._check_worker = None
+        self._dl_worker = None
+        self._cancel_guard = False
+        self._cached_path = ""
+        self._cached_mode = ""
+        self._cached_version = ""
+
+        self.setWindowTitle("软件检查更新")
+        self.setMinimumWidth(560)
+        self.setModal(True)
+        self.setStyleSheet(
+            """
+            QDialog { background-color: #0f1117; color: #f1f5f9; }
+            QLabel { color: #cbd5e1; background: transparent; }
+            QPlainTextEdit {
+                background-color: #151923; color: #e2e8f0;
+                border: 1px solid #262d3d; border-radius: 8px; padding: 10px;
+                font-family: 'Microsoft YaHei UI', sans-serif; font-size: 12px;
+            }
+            """
+        )
+        self._build_ui()
+        if self._release_info is not None:
+            self._apply_release_info(self._release_info)
+        else:
+            self.start_check()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(28, 28)
+        icon_lbl.setPixmap(make_icon("update", "#38bdf8", 24).pixmap(24, 24))
+        hdr.addWidget(icon_lbl)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.lbl_heading = QLabel("车载音乐管家 · 版本更新")
+        self.lbl_heading.setStyleSheet("color: #f8fafc; font-size: 15px; font-weight: 700;")
+        mode = app_updater.get_install_mode()
+        mode_map = {
+            "portable": "绿色便携版（支持原地无缝更新重启）",
+            "installer": "标准安装版（支持静默覆盖升级并重启）",
+            "source": "源码开发态（仅支持检查与浏览发布页）",
+        }
+        self.lbl_sub = QLabel(f"当前版本：{APP_VERSION}  |  运行形态：{mode_map.get(mode, mode)}")
+        self.lbl_sub.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        title_col.addWidget(self.lbl_heading)
+        title_col.addWidget(self.lbl_sub)
+        hdr.addLayout(title_col, 1)
+        layout.addLayout(hdr)
+
+        info_card = QFrame()
+        info_card.setProperty("card", True)
+        ic = QVBoxLayout(info_card)
+        ic.setContentsMargins(14, 12, 14, 12)
+        ic.setSpacing(6)
+
+        self.lbl_status = QLabel("正在连接 GitHub Releases 检查最新版本...")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: 600;")
+        ic.addWidget(self.lbl_status)
+
+        self.lbl_meta = QLabel("")
+        self.lbl_meta.setWordWrap(True)
+        self.lbl_meta.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.lbl_meta.setVisible(False)
+        ic.addWidget(self.lbl_meta)
+        layout.addWidget(info_card)
+
+        notes_lbl = QLabel("更新说明")
+        notes_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 600;")
+        layout.addWidget(notes_lbl)
+
+        self.notes_edit = QPlainTextEdit()
+        self.notes_edit.setReadOnly(True)
+        self.notes_edit.setFixedHeight(170)
+        self.notes_edit.setPlaceholderText("检查完成后将在此展示发布日志...")
+        layout.addWidget(self.notes_edit)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setFixedHeight(10)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.lbl_progress = QLabel("")
+        self.lbl_progress.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.lbl_progress.setVisible(False)
+        layout.addWidget(self.lbl_progress)
+
+        self.chk_auto_check = QCheckBox("启动时后台静默检查新版本")
+        self.chk_auto_check.setChecked(bool(self._main.config.get("auto_check_update", True)))
+        self.chk_auto_check.toggled.connect(self._on_auto_check_toggled)
+        layout.addWidget(self.chk_auto_check)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        self.btn_recheck = QPushButton("重新检查")
+        self.btn_recheck.clicked.connect(self.start_check)
+
+        self.btn_open_release = QPushButton("打开发布页")
+        self.btn_open_release.clicked.connect(self._open_release_page)
+
+        self.btn_primary = QPushButton("一键更新并重启")
+        self.btn_primary.setProperty("variant", "primary")
+        self.btn_primary.setEnabled(False)
+        self.btn_primary.clicked.connect(self._on_primary_clicked)
+
+        self.btn_close = QPushButton("关闭")
+        self.btn_close.clicked.connect(self.close)
+
+        btn_row.addWidget(self.btn_recheck)
+        btn_row.addWidget(self.btn_open_release)
+        btn_row.addStretch()
+        btn_row.addWidget(self.btn_primary)
+        btn_row.addWidget(self.btn_close)
+        layout.addLayout(btn_row)
+
+    def _on_auto_check_toggled(self, checked):
+        self._main.config["auto_check_update"] = bool(checked)
+        save_config(self._main.config)
+
+    def _open_release_page(self):
+        url = self._release_info.html_url if self._release_info else app_updater.RELEASES_PAGE_URL
+        QDesktopServices.openUrl(QUrl(url))
+
+    def start_check(self):
+        if self._dl_worker and self._dl_worker.isRunning():
+            return
+        if self._check_worker and self._check_worker.isRunning():
+            return
+        self.btn_recheck.setEnabled(False)
+        self.btn_primary.setEnabled(False)
+        self.lbl_status.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: 600;")
+        self.lbl_status.setText("正在连接 GitHub Releases 检查最新版本...")
+        self.lbl_meta.setVisible(False)
+        self.progress_bar.setVisible(False)
+        self.lbl_progress.setVisible(False)
+
+        self._check_worker = UpdateCheckWorker()
+        self._check_worker.finished_signal.connect(self._on_check_finished)
+        self._check_worker.start()
+
+    def _on_check_finished(self, info, err):
+        self.btn_recheck.setEnabled(True)
+        if err or info is None:
+            self.lbl_status.setStyleSheet("color: #f87171; font-size: 13px; font-weight: 600;")
+            self.lbl_status.setText("检查更新失败，请确认网络或系统代理后重试。")
+            self.lbl_meta.setVisible(True)
+            self.lbl_meta.setText(f"原因：{err or '未获取到有效发布信息'}")
+            return
+        self._release_info = info
+        self._main._apply_release_badge(info)
+        self._apply_release_info(info)
+
+    def _apply_release_info(self, info):
+        has_new = app_updater.is_newer_version(info.tag_name, APP_VERSION)
+        mode = app_updater.get_install_mode()
+        asset, eff_mode = app_updater.select_asset_for_mode(info, mode)
+
+        pub_txt = info.published_at[:10] if info.published_at else "未知日期"
+        size_mb = (asset.size / (1024 * 1024)) if (asset and asset.size > 0) else 0.0
+        size_txt = f"{size_mb:.1f} MB" if size_mb > 0 else "未知大小"
+        pkg_txt = f"{asset.name}（{size_txt}）" if asset else "未找到匹配安装包"
+
+        self.notes_edit.setPlainText(info.notes or "该版本未附带更新说明。")
+        self.lbl_meta.setVisible(True)
+        self.lbl_meta.setText(
+            f"最新版本：{info.tag_name}  |  发布日期：{pub_txt}  |  更新包：{pkg_txt}  |  来源：{info.source}"
+        )
+
+        if not has_new:
+            self.lbl_status.setStyleSheet("color: #34d399; font-size: 13px; font-weight: 600;")
+            self.lbl_status.setText(f"当前已是最新版本（{APP_VERSION}），无需更新。")
+            self.btn_primary.setText("已是最新版本")
+            self.btn_primary.setEnabled(False)
+            return
+
+        if mode == "source":
+            self.lbl_status.setStyleSheet("color: #fbbf24; font-size: 13px; font-weight: 600;")
+            self.lbl_status.setText(f"发现新版本 {info.tag_name}（当前为源码运行模式，请点击「打开发布页」下载或 git pull 更新）。")
+            self.btn_primary.setText("源码模式不支持覆写")
+            self.btn_primary.setEnabled(False)
+            return
+
+        if asset is None:
+            self.lbl_status.setStyleSheet("color: #fbbf24; font-size: 13px; font-weight: 600;")
+            self.lbl_status.setText(f"发现新版本 {info.tag_name}，但当前 Release 尚未附带 Windows 更新包，可先打开发布页查看。")
+            self.btn_primary.setText("暂无可用更新包")
+            self.btn_primary.setEnabled(False)
+            return
+
+        self.lbl_status.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: 600;")
+        self.lbl_status.setText(f"发现新版本 {info.tag_name}，可一键下载校验并重启升级。")
+        if self._cached_path and os.path.isfile(self._cached_path) and self._cached_version == info.tag_name:
+            self.btn_primary.setText("重试重启（免重下）")
+        else:
+            self.btn_primary.setText("一键更新并重启")
+        self.btn_primary.setEnabled(True)
+
+    def _on_primary_clicked(self):
+        # 若正在下载，则作为「取消下载」按钮（带防误重启守卫）
+        if self._dl_worker and self._dl_worker.isRunning():
+            self._cancel_guard = True
+            self._dl_worker.cancel()
+            self.btn_primary.setEnabled(False)
+            self.btn_primary.setText("正在取消...")
+            self.lbl_progress.setText("正在取消下载，已清理临时文件...")
+            return
+
+        if self._release_info is None:
+            return
+
+        mode = app_updater.get_install_mode()
+        if mode == "source":
+            return
+
+        # 重试重启免重下分支
+        if (
+            self._cached_path
+            and os.path.isfile(self._cached_path)
+            and self._cached_version == self._release_info.tag_name
+        ):
+            self._attempt_apply_and_restart(self._cached_path, self._cached_mode)
+            return
+
+        asset, eff_mode = app_updater.select_asset_for_mode(self._release_info, mode)
+        if asset is None:
+            return
+
+        self._cancel_guard = False
+        self.btn_recheck.setEnabled(False)
+        self.btn_primary.setText("取消下载")
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.lbl_progress.setVisible(True)
+        self.lbl_progress.setText("正在连接下载服务器...")
+
+        self._dl_worker = UpdateDownloadWorker(asset, self._release_info.tag_name, eff_mode)
+        self._dl_worker.progress_signal.connect(self._on_download_progress)
+        self._dl_worker.status_signal.connect(lambda msg: self.lbl_progress.setText(msg))
+        self._dl_worker.finished_signal.connect(self._on_download_finished)
+        self._dl_worker.start()
+
+    def _on_download_progress(self, downloaded, total, speed_bps):
+        if total > 0:
+            pct = max(0, min(100, int(downloaded * 100 / total)))
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(pct)
+            dl_mb = downloaded / (1024 * 1024)
+            tot_mb = total / (1024 * 1024)
+            spd_str = f"{speed_bps / (1024 * 1024):.2f} MB/s" if speed_bps >= 1024 * 1024 else f"{speed_bps / 1024:.0f} KB/s"
+            self.lbl_progress.setText(f"已下载 {dl_mb:.1f} / {tot_mb:.1f} MB ({pct}%) · {spd_str}")
+        else:
+            self.progress_bar.setRange(0, 0)
+            dl_mb = downloaded / (1024 * 1024)
+            self.lbl_progress.setText(f"已下载 {dl_mb:.1f} MB...")
+
+    def _on_download_finished(self, path, effective_mode, err):
+        self.btn_recheck.setEnabled(True)
+        if self._cancel_guard or err == "CANCELLED":
+            self._cancel_guard = False
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.lbl_progress.setText("已取消更新，未对当前程序做任何修改。")
+            self.btn_primary.setText("一键更新并重启")
+            self.btn_primary.setEnabled(True)
+            return
+
+        if err or not path:
+            self.progress_bar.setRange(0, 100)
+            self.lbl_status.setStyleSheet("color: #f87171; font-size: 13px; font-weight: 600;")
+            self.lbl_status.setText("下载或校验失败，当前版本未受影响。")
+            self.lbl_progress.setText(f"错误详情：{err or '未知错误'}")
+            self.btn_primary.setText("重新下载并更新")
+            self.btn_primary.setEnabled(True)
+            return
+
+        self._cached_path = path
+        self._cached_mode = effective_mode
+        self._cached_version = self._release_info.tag_name if self._release_info else ""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.lbl_progress.setText("校验通过（SHA256 / 可执行文件签名已验证），准备重启更新...")
+        self._attempt_apply_and_restart(path, effective_mode)
+
+    def _attempt_apply_and_restart(self, package_path, effective_mode):
+        if self._cancel_guard:
+            return
+        if not self._main.confirm_update_restart(self):
+            self.lbl_status.setStyleSheet("color: #fbbf24; font-size: 13px; font-weight: 600;")
+            self.lbl_status.setText("已暂缓重启，已校验的更新包已缓存，后台任务完成后可直接点击「重试重启（免重下）」。")
+            self.btn_primary.setText("重试重启（免重下）")
+            self.btn_primary.setEnabled(True)
+            return
+
+        self.btn_primary.setEnabled(False)
+        self.btn_recheck.setEnabled(False)
+        self.lbl_progress.setText("正在切换新版本并拉起新进程...")
+
+        if effective_mode == "installer":
+            ok, err = app_updater.apply_installer_update_and_launch(package_path, current_pid=os.getpid())
+        else:
+            ok, err = app_updater.apply_portable_update_and_launch(package_path, current_pid=os.getpid())
+
+        if not ok:
+            self.btn_recheck.setEnabled(True)
+            self.btn_primary.setText("重试重启（免重下）")
+            self.btn_primary.setEnabled(True)
+            self.lbl_status.setStyleSheet("color: #f87171; font-size: 13px; font-weight: 600;")
+            self.lbl_status.setText("启动新版本失败（已保护当前版本未损坏），可直接点「重试重启（免重下）」。")
+            self.lbl_progress.setText(err)
+            return
+
+        self.accept()
+        self._main.execute_update_restart()
+
+    def closeEvent(self, event):
+        if self._dl_worker and self._dl_worker.isRunning():
+            self._cancel_guard = True
+            self._dl_worker.cancel()
+            self._dl_worker.wait(2000)
+        if self._check_worker and self._check_worker.isRunning():
+            self._check_worker.wait(1000)
+        super().closeEvent(event)
+
+
 # ----------------- 无边框一体暗黑顶栏 ----------------- #
 
 
@@ -1520,6 +1920,11 @@ class MainWindow(QMainWindow):
         self._dwm_applied = False
         self._resize_cursor_active = False
         self._force_quit = False
+        self._updating_restart = False
+        self._ipc_server = None
+        self._latest_release_info = None
+        self._update_check_worker = None
+        self._update_dialog = None
         self._close_hint_shown = False
 
         self.config = load_config()
@@ -1648,6 +2053,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(900, self._resume_persisted_cloud_tasks)
         QTimer.singleShot(1200, self._check_qq_cookie_on_startup)
         QTimer.singleShot(1800, lambda: music_api.cleanup_old_trash(self.library_dir, max_age_days=3))
+        QTimer.singleShot(2000, lambda: app_updater.cleanup_old_update_artifacts_async(keep_version=APP_VERSION))
+        QTimer.singleShot(3500, self._check_update_on_startup)
 
     def _track_bg_worker(self, worker):
         if worker not in self._bg_workers:
@@ -2033,6 +2440,16 @@ class MainWindow(QMainWindow):
         self.btn_to_tray.clicked.connect(self.minimize_to_tray)
         sc.addWidget(self.btn_to_tray)
 
+        self.btn_check_update = QPushButton(f" 检查更新 ({APP_VERSION})")
+        self.btn_check_update.setProperty("variant", "ghost")
+        self.btn_check_update.setIcon(make_icon("update", "#94a3b8", 15))
+        self.btn_check_update.setIconSize(QSize(15, 15))
+        self.btn_check_update.setStyleSheet("text-align: left; padding: 5px 6px; font-size: 12px; color: #94a3b8;")
+        self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_check_update.setToolTip("检查 GitHub Releases 新版本并支持一键下载重启升级")
+        self.btn_check_update.clicked.connect(self.open_update_dialog)
+        sc.addWidget(self.btn_check_update)
+
         sb.addWidget(status_card)
         return sidebar
 
@@ -2105,6 +2522,10 @@ class MainWindow(QMainWindow):
         self.tray_taskbar_action.setChecked(bool(self.config.get("show_taskbar_player", True)))
         self.tray_taskbar_action.triggered.connect(self.set_taskbar_player_enabled)
         menu.addAction(self.tray_taskbar_action)
+
+        self.tray_update_action = QAction("检查更新...", self)
+        self.tray_update_action.triggered.connect(self.open_update_dialog)
+        menu.addAction(self.tray_update_action)
 
         tray_show = QAction("打开主界面", self)
         tray_show.triggered.connect(self.restore_from_tray)
@@ -2179,6 +2600,93 @@ class MainWindow(QMainWindow):
             self.taskbar_player.set_user_enabled(enabled)
 
     def quit_application(self):
+        self._force_quit = True
+        self.close()
+
+    def _check_update_on_startup(self):
+        if not self.config.get("auto_check_update", True):
+            return
+        if self._update_check_worker and self._update_check_worker.isRunning():
+            return
+        self._update_check_worker = UpdateCheckWorker()
+        self._update_check_worker.finished_signal.connect(self._on_startup_update_checked)
+        self._update_check_worker.start()
+
+    def _on_startup_update_checked(self, info, err):
+        if err or info is None:
+            return
+        self._apply_release_badge(info, notify_tray=True)
+
+    def _apply_release_badge(self, info, notify_tray=False):
+        self._latest_release_info = info
+        if info is None or not app_updater.is_newer_version(info.tag_name, APP_VERSION):
+            if hasattr(self, "btn_check_update"):
+                self.btn_check_update.setText(f" 检查更新 ({APP_VERSION})")
+                self.btn_check_update.setIcon(make_icon("update", "#94a3b8", 15))
+                self.btn_check_update.setStyleSheet("text-align: left; padding: 5px 6px; font-size: 12px; color: #94a3b8;")
+            if hasattr(self, "tray_update_action"):
+                self.tray_update_action.setText("检查更新...")
+            return
+
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.setText(f" 发现新版 {info.tag_name}")
+            self.btn_check_update.setIcon(make_icon("update", "#38bdf8", 15))
+            self.btn_check_update.setStyleSheet("text-align: left; padding: 5px 6px; font-size: 12px; color: #38bdf8; font-weight: 700;")
+        if hasattr(self, "tray_update_action"):
+            self.tray_update_action.setText(f"更新至 {info.tag_name}...")
+        if notify_tray and hasattr(self, "tray_icon"):
+            self.tray_icon.showMessage(
+                f"发现新版本 {info.tag_name}",
+                "点击左侧栏「发现新版」或托盘菜单即可一键更新并重启。",
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+
+    def open_update_dialog(self):
+        self.restore_from_tray()
+        if self._update_dialog is not None and self._update_dialog.isVisible():
+            self._update_dialog.raise_()
+            self._update_dialog.activateWindow()
+            return
+        dlg = UpdateDialog(self, initial_info=self._latest_release_info)
+        self._update_dialog = dlg
+        dlg.exec()
+        self._update_dialog = None
+
+    def _collect_running_workers(self):
+        running_workers = []
+        if self.dl_worker and self.dl_worker.isRunning():
+            running_workers.append(("下载队列", self.dl_worker))
+        if self.daily_dl_worker and self.daily_dl_worker.isRunning():
+            running_workers.append(("每日推荐入库队列", self.daily_dl_worker))
+        if self.fav_dl_worker and self.fav_dl_worker.isRunning():
+            running_workers.append(("收藏下载队列", self.fav_dl_worker))
+        if self.sync_worker and self.sync_worker.isRunning():
+            running_workers.append(("U 盘同步", self.sync_worker))
+        if self.embed_worker and self.embed_worker.isRunning():
+            running_workers.append(("ID3 标签写入", self.embed_worker))
+        if self.srv_mirror_worker and self.srv_mirror_worker.isRunning():
+            running_workers.append(("服务器镜像同步", self.srv_mirror_worker))
+        if self.cloud_worker.has_pending():
+            running_workers.append(("云端自动上传/删除队列", self.cloud_worker))
+        return running_workers
+
+    def confirm_update_restart(self, parent_widget=None):
+        running_workers = self._collect_running_workers()
+        if not running_workers:
+            return True
+        names = "、".join(n for n, _ in running_workers)
+        ans = QMessageBox.question(
+            parent_widget or self,
+            "任务仍在运行",
+            f"当前正在执行【{names}】，立即更新重启会中断当前任务（未完成的云端任务已持久化，新版本启动后将自动续传）。\n确定立即更新并重启吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def execute_update_restart(self):
+        self._updating_restart = True
         self._force_quit = True
         self.close()
 
@@ -5438,23 +5946,9 @@ class MainWindow(QMainWindow):
         if self.pending_undo is not None:
             self._commit_pending_delete()
 
-        running_workers = []
-        if self.dl_worker and self.dl_worker.isRunning():
-            running_workers.append(("下载队列", self.dl_worker))
-        if self.daily_dl_worker and self.daily_dl_worker.isRunning():
-            running_workers.append(("每日推荐入库队列", self.daily_dl_worker))
-        if self.fav_dl_worker and self.fav_dl_worker.isRunning():
-            running_workers.append(("收藏下载队列", self.fav_dl_worker))
-        if self.sync_worker and self.sync_worker.isRunning():
-            running_workers.append(("U 盘同步", self.sync_worker))
-        if self.embed_worker and self.embed_worker.isRunning():
-            running_workers.append(("ID3 标签写入", self.embed_worker))
-        if self.srv_mirror_worker and self.srv_mirror_worker.isRunning():
-            running_workers.append(("服务器镜像同步", self.srv_mirror_worker))
-        if self.cloud_worker.has_pending():
-            running_workers.append(("云端自动上传/删除队列", self.cloud_worker))
+        running_workers = self._collect_running_workers()
 
-        if running_workers:
+        if running_workers and not self._updating_restart:
             names = "、".join(n for n, _ in running_workers)
             ans = QMessageBox.question(
                 self,
@@ -5467,6 +5961,8 @@ class MainWindow(QMainWindow):
                 self._force_quit = False
                 event.ignore()
                 return
+
+        if running_workers:
             for _, w in running_workers:
                 if hasattr(w, "cancel"):
                     w.cancel()
@@ -5483,6 +5979,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, "taskbar_player") and self.taskbar_player is not None:
             self.taskbar_player.shutdown()
         self.tray_icon.hide()
+        if getattr(self, "_ipc_server", None) is not None:
+            try:
+                self._ipc_server.close()
+            except Exception:
+                pass
+            self._ipc_server = None
         event.accept()
         QApplication.instance().quit()
 
@@ -5535,6 +6037,11 @@ def _install_exception_hooks():
 
 def main():
     _install_exception_hooks()
+    # 若由自更新流程拉起，在初始化单实例锁前同步等待旧进程退出，防止被单实例误杀
+    wait_pid = app_updater.parse_wait_pid_from_argv(sys.argv[1:])
+    if wait_pid:
+        app_updater.wait_for_parent_exit(wait_pid, timeout_sec=15.0)
+
     if sys.platform.startswith("win"):
         try:
             import ctypes
@@ -5560,6 +6067,7 @@ def main():
     ipc_server.listen(SINGLE_INSTANCE_KEY)
 
     window = MainWindow()
+    window._ipc_server = ipc_server
     app.setWindowIcon(window.app_icon)
 
     def _on_wake_signal():

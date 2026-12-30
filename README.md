@@ -11,6 +11,7 @@
 - **云端同步**：SSH/SFTP 原子上传新歌（MP3 + 封面 + 歌词 + `playlist.json`）、删歌同步删远端、以本地为准一键镜像对齐；云端队列持久化，断网任务下次启动自动续传。服务器地址与凭据在应用设置里填写，存本机配置，不写死在代码里。
 - **车载 U 盘制作**：插入 U 盘自动增量比对有效曲目，同步至 `CarMusic/` 子目录，含磁盘空间校验与进度显示。
 - **任务栏迷你播放条**：贴合 Win11 任务栏左下角，无焦点悬浮，展示封面、歌名、同步歌词与播放控制，适配任务栏主题与全屏避让。
+- **自动检查与一键重启更新**：对接 GitHub Releases，支持启动静默检查、手动检查更新、SHA256 + PE 版本完整性校验、便携版原子替换回滚与安装版静默覆盖升级一键重启。
 - **全局快捷键**：`Ctrl+Alt+Space` 播放/暂停，`Ctrl+Alt+Right/Left` 下一首/上一首，`Ctrl+Alt+Backspace` 删除当前歌曲并切下一首（缩进托盘亦有效）。
 
 ## 技术栈
@@ -22,21 +23,17 @@
 ## 运行与打包
 
 ```powershell
-pip install PyQt6 mutagen paramiko psutil pywin32 Pillow
+pip install -r requirements.txt
 python app_gui.py
 ```
 
-打包单文件无黑框 EXE（需图标文件，见下方迁移说明）：
+打包单文件无黑框 EXE：
 
 ```powershell
-python -m PyInstaller --noconsole --onefile --clean `
-  --icon app_icon.ico `
-  --add-data "app_icon.ico;." `
-  --add-data "app_icon.png;." `
-  --name "车载音乐管家" app_gui.py
+python -m PyInstaller --clean --noconfirm 车载音乐管家.spec
 ```
 
-仓库内另有 `车载音乐管家.spec` 可直接 `pyinstaller 车载音乐管家.spec`。
+推送版本 Tag（如 `v2.4.0`）时，GitHub Actions（[release.yml](.github/workflows/release.yml)）会自动在 `windows-latest` 构建单文件便携版（`*-portable.exe`）与 NSIS 安装包（`*-setup.exe`），生成 `SHA256SUMS.txt` 与 `latest.json` 并发布至 GitHub Releases。
 
 配置（曲库目录、服务器同步、QQ 音乐 Cookie 等）在应用内设置，存于用户目录 `CarMusicManager/config.json`；也支持便携模式（程序同目录放 `portable.flag` 或 `config.json`）与环境变量覆写，详见 `app_paths.py`。
 
@@ -55,9 +52,13 @@ python -m PyInstaller --noconsole --onefile --clean `
 | `usb_manager.py` | U 盘检测与增量同步 |
 | `id3_helper.py` | ID3v2.3 封面/歌词内嵌 |
 | `hotkey_manager.py` | Windows 全局快捷键 |
+| `app_updater.py` | GitHub Releases 检查更新、校验与一键替换重启 |
 | `app_paths.py` | 路径与可写性管理（源码/打包/便携模式适配） |
+| `installer/car_music_installer.nsi` | Windows NSIS 安装包与静默覆盖升级脚本 |
+| `scripts/generate_app_icon.py` | 多尺寸应用图标生成脚本 |
+| `scripts/build_release.py` | 版本核验、PE 版本资源与发版清单生成 |
 | `README_ARCHIVE.md` | 项目归档说明与排障备忘 |
 
-## 迁移说明（2026-12-28）
+## 迁移与发版说明
 
-本仓库由自建 Gitea 迁移至 GitHub，为代码快照，完整提交历史保留在 Gitea 备份中。图标二进制文件（`app.ico`、`app_icon.ico`、`app_icon.png`）未随快照迁移，打包前需补回。
+本仓库由自建 Gitea 迁移至 GitHub（代码快照）。已内置 `app_icon.ico`、`app_icon.png` 图标资源及 GitHub Actions 双产物自动发版流水线。

@@ -288,6 +288,14 @@ def make_icon(name, color="#cbd5e1", size=18):
         p.drawEllipse(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64))
         p.drawLine(QPointF(s * 0.32, s * 0.32), QPointF(s * 0.68, s * 0.68))
 
+    elif name == "update":
+        p.drawArc(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64), 45 * 16, 275 * 16)
+        p.drawLine(QPointF(s * 0.72, s * 0.20), QPointF(s * 0.82, s * 0.32))
+        p.drawLine(QPointF(s * 0.82, s * 0.32), QPointF(s * 0.66, s * 0.34))
+        p.drawLine(QPointF(s * 0.50, s * 0.36), QPointF(s * 0.50, s * 0.64))
+        p.drawLine(QPointF(s * 0.39, s * 0.53), QPointF(s * 0.50, s * 0.65))
+        p.drawLine(QPointF(s * 0.61, s * 0.53), QPointF(s * 0.50, s * 0.65))
+
     p.end()
     return QIcon(pix)
 

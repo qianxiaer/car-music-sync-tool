@@ -1,0 +1,149 @@
+name: Release Windows Desktop App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v2.4.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+          $ver = $tag.TrimStart("v", "V")
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag=$tag version=$ver"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Verify code version matches tag
+        shell: pwsh
+        run: |
+          python scripts/build_release.py check-version --tag "${{ steps.meta.outputs.tag }}"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Verify icon assets
+        shell: pwsh
+        run: |
+          python -c "from PIL import Image; im = Image.open('app_icon.ico'); print('ICO size:', im.size); img = Image.open('app_icon.png'); print('PNG size:', img.size)"
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Generate Windows PE version resource
+        shell: pwsh
+        run: |
+          python scripts/build_release.py gen-version-info --tag "${{ steps.meta.outputs.tag }}" --out build/version_info.txt
+
+      - name: Build single-file portable EXE with PyInstaller
+        shell: pwsh
+        env:
+          CAR_MUSIC_VERSION_FILE: ${{ github.workspace }}\build\version_info.txt
+        run: |
+          python -m PyInstaller --clean --noconfirm "车载音乐管家.spec"
+          if (-not (Test-Path "dist\车载音乐管家.exe")) { throw "Missing dist\车载音乐管家.exe" }
+          python scripts/build_release.py verify-pe --exe "dist\车载音乐管家.exe" --tag "${{ steps.meta.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path "dist\release" | Out-Null
+          $portableOut = "dist\release\car-music-sync-tool-${{ steps.meta.outputs.tag }}-windows-x64-portable.exe"
+          Copy-Item "dist\车载音乐管家.exe" $portableOut -Force
+
+      - name: Build NSIS Installer EXE
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            $cand = "C:\Program Files (x86)\NSIS\makensis.exe"
+            if (Test-Path $cand) { $makensis = $cand }
+          }
+          if (-not $makensis) { throw "makensis.exe not found on windows-latest runner" }
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $outExe = (Resolve-Path "dist\release").Path + "\car-music-sync-tool-$tag-windows-x64-setup.exe"
+          $portableExe = (Resolve-Path "dist\车载音乐管家.exe").Path
+          $iconExe = (Resolve-Path "app_icon.ico").Path
+          & $makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$ver" "/DPORTABLE_EXE=$portableExe" "/DOUT_FILE=$outExe" "/DICON_FILE=$iconExe" "installer\car_music_installer.nsi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path $outExe)) { throw "Missing installer output: $outExe" }
+
+      - name: Generate SHA256SUMS.txt and latest.json
+        shell: pwsh
+        run: |
+          python scripts/build_release.py gen-manifest --tag "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" --release-dir "dist\release" --changelog "CHANGELOG.md"
+          Get-ChildItem "dist\release" | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: 车载音乐管家 ${{ steps.meta.outputs.tag }}
+          body_path: dist/release/release_notes.md
+          draft: false
+          prerelease: false
+          files: |
+            dist/release/car-music-sync-tool-${{ steps.meta.outputs.tag }}-windows-x64-portable.exe
+            dist/release/car-music-sync-tool-${{ steps.meta.outputs.tag }}-windows-x64-setup.exe
+            dist/release/SHA256SUMS.txt
+            dist/release/latest.json
+
+      - name: Verify anonymous latest.json & release assets
+        shell: pwsh
+        run: |
+          $expectedTag = "${{ steps.meta.outputs.tag }}"
+          $latestUrl = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
+          $ok = $false
+          for ($i = 1; $i -le 8; $i++) {
+            try {
+              $resp = Invoke-WebRequest -Uri $latestUrl -UseBasicParsing -TimeoutSec 20
+              if ($resp.Content -is [byte[]]) {
+                $jsonText = [Text.Encoding]::UTF8.GetString($resp.Content)
+              } else {
+                $jsonText = [string]$resp.Content
+              }
+              $data = $jsonText | ConvertFrom-Json
+              if ($data.tag_name -eq $expectedTag) {
+                $pUrl = $data.assets.portable.url
+                $iUrl = $data.assets.installer.url
+                $r1 = Invoke-WebRequest -Uri $pUrl -Method Head -UseBasicParsing -TimeoutSec 20
+                $r2 = Invoke-WebRequest -Uri $iUrl -Method Head -UseBasicParsing -TimeoutSec 20
+                if ($r1.StatusCode -eq 200 -and $r2.StatusCode -eq 200) {
+                  Write-Host "Verified latest.json ($expectedTag) and both binary assets on attempt $i."
+                  $ok = $true
+                  break
+                }
+              }
+            } catch {
+              Write-Host "Attempt $i waiting for CDN propagation: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds 10
+          }
+          if (-not $ok) {
+            throw "Failed to verify anonymous latest.json and assets for $expectedTag"
+          }

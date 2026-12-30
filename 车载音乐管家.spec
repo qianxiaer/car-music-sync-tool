@@ -1,5 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 
+_version_file = os.environ.get("CAR_MUSIC_VERSION_FILE") or None
 
 a = Analysis(
     ['app_gui.py'],
@@ -36,4 +38,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=['app_icon.ico'],
+    version=_version_file,
 )
